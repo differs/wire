@@ -341,6 +341,12 @@ EOF
 Address = 10.7.0.1/24$([[ -n "$ip6" ]] && echo ", fddd:2c4:2c4:2c4::1/64")
 PrivateKey = $(wg genkey)
 ListenPort = $port
+PostUp = iptables -t nat -A POSTROUTING -s 10.7.0.0/24 -o eth0 -j MASQUERADE
+PostUp = iptables -A FORWARD -i wg0 -j ACCEPT
+PostUp = iptables -A FORWARD -o wg0 -j ACCEPT
+PostDown = iptables -t nat -D POSTROUTING -s 10.7.0.0/24 -o eth0 -j MASQUERADE
+PostDown = iptables -D FORWARD -i wg0 -j ACCEPT
+PostDown = iptables -D FORWARD -o wg0 -j ACCEPT
 
 EOF
 	chmod 600 /etc/wireguard/wg0.conf
@@ -405,6 +411,55 @@ WantedBy=multi-user.target" >> /etc/systemd/system/wg-iptables.service
 	new_client_setup
 	# Enable and start the wg-quick service
 	systemctl enable --now wg-quick@wg0.service
+	# --- Ensure NAT rules persist even if flushed at runtime (self-healing) ---
+	# Self-healing script: restores wg NAT/forward rules if they are ever flushed.
+	cat > /usr/local/sbin/wg-nat-ensure.sh << 'WGNATEOF'
+#!/bin/bash
+# Ensure WireGuard NAT rules present. Restores them if flushed.
+if ! ip link show wg0 >/dev/null 2>&1; then
+    exit 0
+fi
+if ! iptables -t nat -C POSTROUTING -s 10.7.0.0/24 -o eth0 -j MASQUERADE 2>/dev/null; then
+    iptables -t nat -A POSTROUTING -s 10.7.0.0/24 -o eth0 -j MASQUERADE
+    logger -t wg-nat-ensure 'Restored MASQUERADE rule'
+fi
+if ! iptables -C FORWARD -i wg0 -j ACCEPT 2>/dev/null; then
+    iptables -A FORWARD -i wg0 -j ACCEPT
+    logger -t wg-nat-ensure 'Restored FORWARD -i wg0'
+fi
+if ! iptables -C FORWARD -o wg0 -j ACCEPT 2>/dev/null; then
+    iptables -A FORWARD -o wg0 -j ACCEPT
+    logger -t wg-nat-ensure 'Restored FORWARD -o wg0'
+fi
+exit 0
+WGNATEOF
+	chmod +x /usr/local/sbin/wg-nat-ensure.sh
+	cat > /etc/systemd/system/wg-nat-ensure.service << 'WGNATSVC'
+[Unit]
+Description=Ensure WireGuard NAT rules present
+After=wg-quick@wg0.service network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wg-nat-ensure.sh
+WGNATSVC
+	cat > /etc/systemd/system/wg-nat-ensure.timer << 'WGNATTIMER'
+[Unit]
+Description=Periodically ensure WireGuard NAT rules present
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+WGNATTIMER
+	systemctl daemon-reload
+	systemctl enable wg-nat-ensure.timer
+	systemctl start wg-nat-ensure.timer
+	/usr/local/sbin/wg-nat-ensure.sh
+	# --- End self-healing NAT setup ---
 	echo
 	qrencode -t UTF8 < ~/"$client.conf"
 	echo -e '\xE2\x86\x91 That is a QR code containing your client configuration.'
@@ -533,6 +588,14 @@ else
 					rm -f /etc/systemd/system/wg-iptables.service
 				fi
 				systemctl disable --now wg-quick@wg0.service
+				# Remove self-healing NAT keepalive if present
+				if [ -f /etc/systemd/system/wg-nat-ensure.timer ]; then
+					systemctl disable --now wg-nat-ensure.timer 2>/dev/null
+					rm -f /etc/systemd/system/wg-nat-ensure.timer
+					rm -f /etc/systemd/system/wg-nat-ensure.service
+				fi
+				rm -f /usr/local/sbin/wg-nat-ensure.sh
+				systemctl daemon-reload
 				rm -f /etc/sysctl.d/30-wireguard-forward.conf
 				if [[ "$os" == "ubuntu" && "$os_version" -ge 2004 ]]; then
 					# Ubuntu 20.04 or higher

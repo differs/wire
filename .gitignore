@@ -1,0 +1,7 @@
+# Large binaries
+*.tar.gz
+*.zip
+# Backup / temp files
+*.bak.*
+*.editing
+*~
